@@ -3,6 +3,19 @@ require('dotenv').config();
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { Readable } = require('node:stream');
+const ffmpegPath = require('ffmpeg-static');
+if (ffmpegPath) process.env.FFMPEG_PATH = ffmpegPath;
+
+const {
+	AudioPlayerStatus,
+	createAudioPlayer,
+	createAudioResource,
+	entersState,
+	joinVoiceChannel,
+	StreamType,
+	VoiceConnectionStatus,
+} = require('@discordjs/voice');
 const {
 	ChannelType,
 	Client,
@@ -16,10 +29,15 @@ const {
 const token = process.env.DISCORD_TOKEN;
 const clientId = process.env.DISCORD_CLIENT_ID;
 const guildId = process.env.DISCORD_GUILD_ID;
+const quranGuildId = process.env.QURAN_GUILD_ID;
+const quranVoiceChannelId = process.env.QURAN_VOICE_CHANNEL_ID;
+const quranStreamUrl = process.env.QURAN_STREAM_URL;
 const dataDirectory = path.join(__dirname, 'data');
 const dataPath = path.join(dataDirectory, 'moderation.json');
 const violationHistory = new Map();
 const spamHistory = new Map();
+const quranSessions = new Map();
+const quranStarting = new Set();
 const violationWindowMs = 10 * 60 * 1000;
 const timeoutDurationMs = 10 * 60 * 1000;
 
@@ -176,10 +194,22 @@ const commands = [
 			.setDescription('Remove a word or phrase from the filter.')
 			.addStringOption(option => option.setName('phrase').setDescription('Phrase to remove').setRequired(true).setMaxLength(100)))
 		.addSubcommand(subcommand => subcommand.setName('list').setDescription('List blocked words and phrases.')),
+	new SlashCommandBuilder()
+		.setName('quran')
+		.setDescription('Control the Quran FM radio in the configured voice channel.')
+		.setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+		.addSubcommand(subcommand => subcommand.setName('start').setDescription('Start the live Quran radio stream.'))
+		.addSubcommand(subcommand => subcommand.setName('stop').setDescription('Stop the Quran radio stream.'))
+		.addSubcommand(subcommand => subcommand.setName('status').setDescription('Check the Quran radio status.')),
 ].map(command => command.toJSON());
 
 const client = new Client({
-	intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+	intents: [
+		GatewayIntentBits.Guilds,
+		GatewayIntentBits.GuildMessages,
+		GatewayIntentBits.GuildVoiceStates,
+		GatewayIntentBits.MessageContent,
+	],
 });
 
 function defaultReason(interaction) {
@@ -199,6 +229,89 @@ async function sendModLog(guild, description) {
 		await channel.send({ content: description });
 	} catch (error) {
 		console.error(`Could not send moderation log for guild ${guild.id}:`, error);
+	}
+}
+
+function stopQuranRadio(guildIdValue) {
+	const session = quranSessions.get(guildIdValue);
+	if (!session) return false;
+
+	quranSessions.delete(guildIdValue);
+	session.abortController.abort();
+	session.player.stop(true);
+	session.audioStream.destroy();
+	session.connection.destroy();
+	return true;
+}
+
+async function startQuranRadio(guild) {
+	if (!quranGuildId || !quranVoiceChannelId || !quranStreamUrl) {
+		throw new Error('Set QURAN_GUILD_ID, QURAN_VOICE_CHANNEL_ID, and QURAN_STREAM_URL in .env.');
+	}
+	if (guild.id !== quranGuildId) {
+		throw new Error('Quran radio is configured for a different server.');
+	}
+	if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
+		throw new Error('The ffmpeg-static binary is missing. Reinstall dependencies and approve its install script.');
+	}
+
+	const streamUrl = new URL(quranStreamUrl);
+	if (!['http:', 'https:'].includes(streamUrl.protocol)) {
+		throw new Error('QURAN_STREAM_URL must use HTTP or HTTPS.');
+	}
+
+	const voiceChannel = await guild.channels.fetch(quranVoiceChannelId);
+	if (!voiceChannel || voiceChannel.type !== ChannelType.GuildVoice) {
+		throw new Error('QURAN_VOICE_CHANNEL_ID must be a voice channel in the configured server.');
+	}
+
+	const abortController = new AbortController();
+	let audioStream;
+	let connection;
+	try {
+		const response = await fetch(streamUrl, { signal: abortController.signal, redirect: 'follow' });
+		if (!response.ok || !response.body) {
+			throw new Error(`Radio stream returned HTTP ${response.status}.`);
+		}
+
+		audioStream = Readable.fromWeb(response.body);
+		connection = joinVoiceChannel({
+			channelId: voiceChannel.id,
+			guildId: guild.id,
+			adapterCreator: guild.voiceAdapterCreator,
+			selfDeaf: true,
+		});
+		await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+
+		const player = createAudioPlayer();
+		const session = { abortController, audioStream, connection, player };
+		quranSessions.set(guild.id, session);
+		connection.subscribe(player);
+		player.on('error', error => {
+			console.error(`Quran radio player failed in guild ${guild.id}:`, error);
+			if (quranSessions.get(guild.id) === session) stopQuranRadio(guild.id);
+		});
+		connection.on('error', error => {
+			console.error(`Quran radio voice connection failed in guild ${guild.id}:`, error);
+			if (quranSessions.get(guild.id) === session) stopQuranRadio(guild.id);
+		});
+		player.on('stateChange', (_oldState, newState) => {
+			if (newState.status === AudioPlayerStatus.Idle && quranSessions.get(guild.id) === session) {
+				console.error(`Quran radio stream ended in guild ${guild.id}. Run /quran start to reconnect.`);
+				stopQuranRadio(guild.id);
+			}
+		});
+		player.play(createAudioResource(audioStream, { inputType: StreamType.Arbitrary }));
+		return voiceChannel;
+	} catch (error) {
+		if (quranSessions.has(guild.id)) {
+			stopQuranRadio(guild.id);
+		} else {
+			abortController.abort();
+			audioStream?.destroy();
+			connection?.destroy();
+		}
+		throw error;
 	}
 }
 
@@ -272,6 +385,37 @@ client.on('interactionCreate', async interaction => {
 		const reason = defaultReason(interaction);
 
 		switch (interaction.commandName) {
+			case 'quran': {
+				const subcommand = interaction.options.getSubcommand();
+				if (interaction.guildId !== quranGuildId) {
+					await interaction.reply({ content: 'Quran radio is configured for a different server.', ephemeral: true });
+					break;
+				}
+				if (subcommand === 'status') {
+					const playing = quranSessions.get(interaction.guildId)?.player.state.status === AudioPlayerStatus.Playing;
+					await interaction.reply({ content: `Quran radio is ${playing ? 'playing' : 'stopped'}.`, ephemeral: true });
+					break;
+				}
+				if (subcommand === 'stop') {
+					const stopped = stopQuranRadio(interaction.guildId);
+					await interaction.reply({ content: stopped ? 'Quran radio stopped.' : 'Quran radio was not playing.', ephemeral: true });
+					break;
+				}
+				if (quranSessions.has(interaction.guildId) || quranStarting.has(interaction.guildId)) {
+					await interaction.reply({ content: 'Quran radio is already starting or playing.', ephemeral: true });
+					break;
+				}
+
+				quranStarting.add(interaction.guildId);
+				try {
+					await interaction.deferReply({ ephemeral: true });
+					const channel = await startQuranRadio(interaction.guild);
+					await interaction.editReply(`Quran FM radio started in <#${channel.id}>.`);
+				} finally {
+					quranStarting.delete(interaction.guildId);
+				}
+				break;
+			}
 			case 'warn': {
 				const warnReason = interaction.options.getString('reason', true);
 				const warning = {
@@ -416,7 +560,8 @@ client.on('interactionCreate', async interaction => {
 		console.error(`Command ${interaction.commandName} failed:`, error);
 		const response = { content: 'The command failed. Check bot permissions, role position, and channel access, then try again.', ephemeral: true };
 		try {
-			if (interaction.replied || interaction.deferred) await interaction.followUp(response);
+			if (interaction.deferred) await interaction.editReply(response);
+			else if (interaction.replied) await interaction.followUp(response);
 			else await interaction.reply(response);
 		} catch (replyError) {
 			console.error(`Could not report failure for command ${interaction.commandName}:`, replyError);
